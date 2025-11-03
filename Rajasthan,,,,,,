@@ -1,0 +1,404 @@
+import os
+import time
+import json
+import shutil
+import base64
+import glob
+import re
+import logging
+import io
+import urllib3
+import pandas as pd
+import requests
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+
+# optional gspread import (fallback to CSV export if not installed)
+try:
+    import gspread
+    from oauth2client.service_account import ServiceAccountCredentials
+    GSPREAD_AVAILABLE = True
+except Exception:
+    GSPREAD_AVAILABLE = False
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+
+# ---------- CONFIG ----------
+BASE_DIR = r"C:\Users\Dell\Desktop\BHEL_TENDERS"
+TEMP_DOWNLOAD_DIR = os.path.join(BASE_DIR, "temp_downloads")
+SHEET_KEY = "19WWSC746OhPcipxc-hQ7ceOyqG9E2BkCA-RLDhXEkvM"
+SHEET_GID = "636876495"
+CREDENTIALS_JSON = "credentials.json"
+RAJ_LANDING = "https://eproc.rajasthan.gov.in/nicgep/app"
+RAJ_STATUS = "https://eproc.rajasthan.gov.in/nicgep/app?page=WebTenderStatusLists&service=page"
+CHROME_WAIT = 30
+TEST_LIMIT = None
+HEADLESS = False
+
+# ---------- Helpers ----------
+def ensure_dirs():
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.makedirs(TEMP_DOWNLOAD_DIR, exist_ok=True)
+
+def create_driver(download_dir: str = TEMP_DOWNLOAD_DIR, headless: bool = HEADLESS):
+    opts = webdriver.ChromeOptions()
+    if headless:
+        opts.add_argument("--headless=new")
+    opts.add_argument("--start-maximized")
+    opts.add_argument("--disable-blink-features=AutomationControlled")
+    opts.add_experimental_option("detach", True)
+    prefs = {"download.default_directory": download_dir,
+             "download.prompt_for_download": False,
+             "download.directory_upgrade": True,
+             "plugins.always_open_pdf_externally": True}
+    opts.add_experimental_option("prefs", prefs)
+    driver = webdriver.Chrome(options=opts)
+    driver.set_page_load_timeout(60)
+    return driver
+
+def fetch_sheet_df(sheet_key: str, gid: str | None = None) -> pd.DataFrame | None:
+    """Read Google Sheet via gspread or CSV fallback"""
+    if not sheet_key:
+        return None
+    if GSPREAD_AVAILABLE:
+        try:
+            scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
+            creds = ServiceAccountCredentials.from_json_keyfile_name(CREDENTIALS_JSON, scope)
+            gc = gspread.authorize(creds)
+            sh = gc.open_by_key(sheet_key)
+            ws = None
+            if gid:
+                gid_int = int(gid)
+                for w in sh.worksheets():
+                    props = getattr(w, "_properties", {}) or {}
+                    if props.get("sheetId") == gid_int:
+                        ws = w
+                        break
+            if ws is None:
+                ws = sh.get_worksheet(0)
+            records = ws.get_all_records()
+            return pd.DataFrame(records)
+        except Exception as e:
+            logging.warning("gspread read failed (%s). Falling back to CSV.", e)
+
+    # fallback to CSV
+    try:
+        gid_param = gid or "0"
+        url = f"https://docs.google.com/spreadsheets/d/{sheet_key}/export?format=csv&gid={gid_param}"
+        resp = requests.get(url, timeout=20, verify=False)
+        resp.raise_for_status()
+        content = resp.content.decode("utf-8", errors="replace")
+        return pd.read_csv(io.StringIO(content))
+    except Exception as e:
+        logging.error("Could not fetch sheet via CSV export: %s", e)
+        return None
+
+def detect_tender_column(df: pd.DataFrame):
+    """More robust detection of tender id column (checks common names then heuristics)."""
+    if df is None or df.empty:
+        return None
+
+    # normalize column names for matching
+    cols = [str(c).strip() for c in df.columns]
+
+    # common header patterns
+    patterns = [r"tender\s*id", r"tender\s*no", r"tenderid", r"tender\b", r"ref", r"id\s*tender", r"tender\s*number"]
+    for i, c in enumerate(cols):
+        for p in patterns:
+            if re.search(p, c, re.I):
+                return df.columns[i]
+
+    # If header looks like "E" or "U" sometimes present, skip those as tender id
+    # Next: heuristics — choose column with many non-empty alphanumeric values
+    best_col = None
+    best_score = -1
+    for i, c in enumerate(cols):
+        try:
+            ser = df[df.columns[i]].dropna().astype(str).str.strip()
+            if ser.empty:
+                continue
+            # score = fraction of rows that look like an id (alnum or with / -)
+            looks_like_id = ser.str.match(r"^[A-Za-z0-9\/\-\s\.\:]{3,}$")
+            score = looks_like_id.sum() / max(1, len(ser))
+            # prefer non-header-like columns (not single-letter U/E)
+            if re.fullmatch(r"[A-Za-z]$", c):
+                score *= 0.6
+            if score > best_score:
+                best_score = score
+                best_col = df.columns[i]
+        except Exception:
+            continue
+
+    if best_score >= 0.1:
+        return best_col
+
+    # fallback: first non-empty column
+    for i, c in enumerate(cols):
+        try:
+            if df[df.columns[i]].dropna().astype(str).str.strip().astype(bool).any():
+                return df.columns[i]
+        except Exception:
+            continue
+
+    return None
+
+def filter_tenders_for_rajasthan_and_U_hash(df: pd.DataFrame) -> list:
+    """
+    Robust selection of tender ids for Rajasthan:
+    - Prefer rows where Column U (21st, index 20) contains '#' (trimmed/contains)
+    - If U not present or no '#' found, fallback to Column E (5th, index 4)
+    - Prefer rows that mention Rajasthan (variants) anywhere; if none, use '#' rows only.
+    Returns list of tender ids (unique, preserved order).
+    """
+    if df is None or df.empty:
+        logging.error("Empty dataframe passed to filter function.")
+        return []
+
+    df = df.copy()
+    # normalize column names (strip)
+    orig_cols = list(df.columns)
+    df.columns = [str(c).strip() for c in orig_cols]
+    logging.info("Columns: %s", df.columns.tolist())
+
+    def has_hash_in(col):
+        try:
+            s = df[col].astype(str).fillna("").map(lambda x: x.strip())
+            return s.eq("#").any() or s.str.contains("#", regex=False).any()
+        except Exception:
+            return False
+
+    # Try explicit 'U' header
+    u_col = None
+    for c in df.columns:
+        if str(c).strip().upper() == "U":
+            u_col = c
+            break
+
+    # Else positional 21st
+    if u_col is None and df.shape[1] >= 21:
+        u_col = df.columns[20]
+
+    # If chosen u_col doesn't have '#', search any column with '#'
+    if u_col is None or not has_hash_in(u_col):
+        for c in df.columns:
+            if has_hash_in(c):
+                u_col = c
+                break
+
+    # Fallback to E (index 4) if still not found
+    e_col = df.columns[4] if df.shape[1] >= 5 else None
+    if (u_col is None or not has_hash_in(u_col)) and e_col is not None and has_hash_in(e_col):
+        logging.info("Using column E as fallback for '#': %s", e_col)
+        u_col = e_col
+
+    if u_col is None:
+        logging.error("Could not find a column with '#' (U or fallback).")
+        return []
+
+    logging.info("Selected column for '#' detection: %s", u_col)
+    # debug: show sample values
+    try:
+        logging.debug("Sample values in chosen column: %s", df[u_col].astype(str).fillna("").head(10).tolist())
+    except Exception:
+        pass
+
+    # Build mask for '#' rows (strip and look for '#')
+    try:
+        mask_hash = df[u_col].astype(str).fillna("").map(lambda x: "#" in x.strip())
+    except Exception:
+        mask_hash = df[u_col].astype(str).fillna("").map(lambda x: "#" in x)
+
+    if not mask_hash.any():
+        logging.warning("No rows with '#' after all checks in column %s", u_col)
+        return []
+
+    # detect Rajasthan marker — many variants and misspellings
+    raj_patterns = [r"rajasthan", r"rajasthan e-?proc", r"rajasthan eproc", r"rajasthan e proc", r"rajashan"]
+    def row_has_raj(row):
+        try:
+            combined = " ".join([str(x) for x in row]).lower()
+            for p in raj_patterns:
+                if re.search(p, combined, re.I):
+                    return True
+            return False
+        except Exception:
+            return False
+
+    # Prefer explicit state/location column if present
+    state_col = None
+    for c in df.columns:
+        if re.search(r"state|location|place|district|region|state_name|portal", c, re.I):
+            state_col = c
+            break
+
+    if state_col:
+        mask_state = df[state_col].astype(str).fillna("").str.contains("|".join([p.replace("\\","") for p in raj_patterns]), case=False, na=False, regex=True)
+    else:
+        mask_state = df.apply(lambda r: row_has_raj(r), axis=1)
+
+    final_mask = mask_hash & mask_state
+    if not final_mask.any():
+        logging.info("No rows matched both '#' and Rajasthan marker; falling back to '#' only.")
+        final_mask = mask_hash
+
+    tender_col = detect_tender_column(df)
+    if tender_col is None:
+        logging.error("Could not auto-detect tender id column; inspect df.columns and df.head().")
+        # print debug sample so user can inspect
+        logging.info("Columns sample: %s", df.columns.tolist())
+        try:
+            logging.info("Data sample:\n%s", df.head(6).to_string())
+        except Exception:
+            pass
+        return []
+
+    # extract unique tender ids preserving order
+    series = df.loc[final_mask, tender_col].dropna().astype(str).str.strip()
+    out = []
+    seen = set()
+    for v in series.tolist():
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+
+    logging.info("Returning %d tender ids from column '%s'.", len(out), tender_col)
+    return out
+
+def wait_for_manual_confirmation(tender_id: str):
+    input(f"\nTender {tender_id}: solve CAPTCHA in browser, click Search, then press ENTER to continue...")
+
+def save_current_tab_pdf(driver, out_folder, base_name):
+    try:
+        driver.switch_to.window(driver.window_handles[-1])
+        res = driver.execute_cdp_cmd("Page.printToPDF", {"printBackground": True})
+        data = res.get("data")
+        if data:
+            out_path = os.path.join(out_folder, f"{base_name}.pdf")
+            with open(out_path, "wb") as f:
+                f.write(base64.b64decode(data))
+            return out_path
+    except Exception:
+        pass
+    return None
+
+def download_url_with_requests(driver, url, out_folder):
+    if not url:
+        return None
+    try:
+        filename = os.path.basename(url.split("?")[0]) or "resource"
+        filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+        out_path = os.path.join(out_folder, filename)
+        sess = requests.Session()
+        for c in driver.get_cookies():
+            name = c.get("name") or c.get("Name")
+            val = c.get("value") or c.get("Value")
+            if name:
+                sess.cookies.set(name, val)
+        with sess.get(url, stream=True, timeout=60, verify=False) as r:
+            r.raise_for_status()
+            with open(out_path, "wb") as fh:
+                for chunk in r.iter_content(1024 * 64):
+                    if chunk:
+                        fh.write(chunk)
+        return out_path
+    except Exception:
+        return None
+
+def download_all_documents(driver, folder):
+    saved = []
+    driver.switch_to.window(driver.window_handles[-1])
+    anchors = driver.find_elements(By.TAG_NAME, "a")
+    for a in anchors:
+        try:
+            href = (a.get_attribute("href") or "").strip()
+            if href and any(ext in href.lower() for ext in [".pdf", ".xls", ".xlsx", ".doc", ".docx"]):
+                got = download_url_with_requests(driver, href, folder)
+                if got:
+                    saved.append(got)
+        except Exception:
+            continue
+    return list(dict.fromkeys(saved))
+
+def process_rajasthan_tender(tender_id: str) -> dict:
+    ensure_dirs()
+    folder = os.path.join(BASE_DIR, f"RAJ_{tender_id}")
+    os.makedirs(folder, exist_ok=True)
+    driver = create_driver()
+    wait = WebDriverWait(driver, CHROME_WAIT)
+    summary_pdf = None
+    downloaded = []
+
+    try:
+        driver.get(RAJ_LANDING)
+        time.sleep(0.8)
+        driver.get(RAJ_STATUS)
+        time.sleep(0.8)
+
+        try:
+            input_box = wait.until(EC.presence_of_element_located((By.NAME, "searchCriteria3")))
+        except Exception:
+            input_box = driver.find_element(By.XPATH, "//input[contains(@placeholder,'Tender')]")
+        input_box.clear()
+        input_box.send_keys(str(tender_id).strip())
+
+        wait_for_manual_confirmation(tender_id)
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "table tbody tr")))
+
+        rows = driver.find_elements(By.CSS_SELECTOR, "table tbody tr")
+        if rows:
+            last_td = rows[0].find_elements(By.TAG_NAME, "td")[-1]
+            for tag in ("a", "input", "button", "img"):
+                try:
+                    el = last_td.find_element(By.TAG_NAME, tag)
+                    if el:
+                        driver.execute_script("arguments[0].click();", el)
+                        break
+                except Exception:
+                    continue
+
+        input("If needed, click status manually and press ENTER...")
+
+        try:
+            stage = wait.until(EC.element_to_be_clickable((By.LINK_TEXT, "Click link to view the all stage summary Details")))
+            driver.execute_script("arguments[0].click();", stage)
+        except Exception:
+            input("Click stage summary manually and press ENTER...")
+
+        time.sleep(1)
+        summary_pdf = save_current_tab_pdf(driver, folder, f"{tender_id}_StageSummary")
+        downloaded = download_all_documents(driver, folder)
+    except Exception as e:
+        logging.error("Error processing tender %s: %s", tender_id, e)
+    finally:
+        driver.quit()
+
+    result = {"tender_id": tender_id, "summary_pdf": summary_pdf, "downloaded": downloaded}
+    with open(os.path.join(folder, "download_log.json"), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+    return result
+
+def main():
+    ensure_dirs()
+    df = fetch_sheet_df(SHEET_KEY, gid=SHEET_GID)
+    if df is None or df.empty:
+        logging.error("Sheet read failed.")
+        return
+    tender_ids = filter_tenders_for_rajasthan_and_U_hash(df)
+    if not tender_ids:
+        logging.error("No tender ids matched column U (#) and Rajasthan.")
+        return
+    if TEST_LIMIT:
+        tender_ids = tender_ids[:TEST_LIMIT]
+    results = []
+    for tid in tender_ids:
+        logging.info("Processing tender: %s", tid)
+        results.append(process_rajasthan_tender(tid))
+    with open(os.path.join(BASE_DIR, "rajasthan_all_results.json"), "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2)
+    logging.info("All results saved successfully.")
+
+if __name__ == "__main__":
+    main()
